@@ -9,14 +9,14 @@
   "hr": 74, "spo2": 97, "temp": 36.6,
   "bp_sys": 128, "bp_dia": 82,
   "steps": 1520, "battery": 84,
-  "fall": false, "sos": false,
+  "fall": false, "sos": false, "worn": true,
   "lat": 6.6669, "lng": -1.6160, "gps_acc": 8
 }
 ```
 
 | Field | Type | Notes |
 |---|---|---|
-| device_id | string | **required**; must equal the patient's "Watch ID" (Admin → Patients) |
+| device_id | string | **required**; the watch must be **paired** to an *active* monitored patient (Admin → Watches / Manage → Watch). Data from unpaired watches or ended patients is rejected. |
 | ts | ISO-8601 | optional, defaults to receive time |
 | hr | bpm | heart rate |
 | spo2 | % | blood oxygen |
@@ -27,8 +27,15 @@
 | fall | bool | true once when a fall is detected (accelerometer) |
 | sos | bool | true once when the SOS button is pressed |
 | lat / lng / gps_acc | deg / deg / m | GPS fix |
+| worn | bool | optional, default true. `false` = watch off the wrist (skin sensor). HR/SpO₂ can be null; raises an amber **not worn** alert |
 
 Inside the web app every payload goes through `Engine.ingest(payload)` (js/engine.js). The simulator uses the same function, and it pauses for any watch that sent real data in the last 30 s.
+
+### Pairing, offline and not-worn rules
+* A watch is paired by the hospital at enrolment (or Manage → Watch). Ending monitoring unpairs it and marks it *cleaning*. Watch states: available, paired, cleaning, maintenance.
+* **Offline:** if a paired watch sends nothing for `offlineMinutes` (js/config.js, default 2 in the demo; use around 15–30 in real life), an amber *Watch offline* alert is raised. It closes automatically when data arrives again.
+* **Not worn:** `worn:false` raises an amber alert that closes when the watch is worn again.
+* Every alarm carries `faCard` (first-aid card id). The caretaker screen opens that card.
 
 ## 2. Production design (needs a small backend; not in this static demo)
 
