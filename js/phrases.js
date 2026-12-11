@@ -18,6 +18,8 @@ window.LANGUAGES = { tw: "Twi (Akan)", kus: "Kusaal (Kusaasi)", en: "English" };
    Current audio: tw + kus = machine-generated (Meta MMS TTS, CC-BY-NC, demo only),
    en = machine-generated. Missing file -> browser speechSynthesis reads the text. */
 
+/* Keys added in v2 (post-discharge): appointment, checkin_due, checkin_alert, not_worn, device_offline.
+   Older keys say "Grandparent"/"Nana" – fine for elderly patients; record neutral versions for younger patients. */
 window.PHRASES = {
   med_reminder: {
     icon: "💊", color: "blue",
@@ -108,5 +110,35 @@ window.PHRASES = {
     tw: "Dɔkota anaa nɛɛse no reba. Mma wo koma ntu.",
     kus: "Dɔgita kenna. Da yɛ'ɛs.",  // DRAFT – verify with native speaker
     en: "The doctor or nurse is coming. Do not worry."
+  },
+  appointment: {
+    icon: "📅", color: "blue",
+    tw: "Nkaeɛ: ayaresabea nhyiamu bi reba. Mesrɛ wo, fa ayarefoɔ no kɔ ayaresabea hɔ ntɛm.",  // DRAFT
+    kus: "Tiak: asibiti daar paae. Kenn ni ban'ad la asibiti.",  // DRAFT – verify with native speaker
+    en: "Reminder: there is a hospital appointment. Please take the patient to the hospital on time."
+  },
+  checkin_due: {
+    icon: "📝", color: "blue",
+    tw: "Mesrɛ wo, yɛ ɛnnɛ nhwehwɛmu no. Mia mfoni no so na ka sɛnea ayarefoɔ no te kyerɛ ayaresabea.",  // DRAFT
+    kus: "Ti'is asibiti ban'ad la an si'em zina.",  // DRAFT – verify with native speaker
+    en: "Please do today's check-in. Tap the pictures to tell the hospital how the patient is."
+  },
+  checkin_alert: {
+    icon: "⚠️", color: "red",
+    tw: "Wo mmuaeɛ no ma yɛn ho dwiriw. Yɛaka akyerɛ ayaresabea. Di mmoa a edi kan no akyi na frɛ ayaresabea.",  // DRAFT
+    kus: "Asibiti wum la. Bu'ol asibiti tɔ'ɔ!",  // DRAFT – verify with native speaker
+    en: "Your answers are worrying. The hospital has been told. Follow the first aid steps and call the hospital."
+  },
+  not_worn: {
+    icon: "⌚❌", color: "amber",
+    tw: "Wɔnhyɛ dɔnhwerɛ no. Mesrɛ wo, fa dɔnhwerɛ no hyɛ ayarefoɔ no nsa.",  // DRAFT
+    kus: "Ban'ad pu lɛb saŋa nuudaug. Lɛb li o nu'ug.",  // DRAFT – verify with native speaker
+    en: "The watch is not being worn. Please put the watch back on the patient's wrist."
+  },
+  device_offline: {
+    icon: "📵", color: "amber",
+    tw: "Dɔnhwerɛ no mfa nsɛm mmrɛ. Mesrɛ wo, hwɛ sɛ ɛwɔ tumi na ɛso.",  // DRAFT
+    kus: "Saŋa nuudaug pu tʋm. Gos ka li mɔr chaaji.",  // DRAFT – verify with native speaker
+    en: "The watch is not sending data. Please check that it is charged and switched on."
   }
 };

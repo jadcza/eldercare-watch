@@ -1,5 +1,8 @@
 /* ===========================================================
    Engine: device ingest, alert rules, medication scheduler,
+   appointment reminders, caretaker check-in escalation,
+   device offline / not-worn detection, readmission-risk score,
+   hospital actions (pair / unpair watch, end monitoring),
    smartwatch SIMULATOR and optional real device feed polling.
    Only one browser tab (the "leader") runs the engine so that
    several open tabs don't duplicate readings, alerts or SMS.
@@ -17,8 +20,11 @@
   const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
   const jitter = (v, s) => v + (Math.random() - 0.5) * 2 * s;
   const hhmm = (d) => d.toTimeString().slice(0, 5);
-  function thresholdsFor(p) { const base = JSON.parse(JSON.stringify(Store.getSettings().thresholds)); const o = p.thresholds || {};
+  // hospital default thresholds, overridden by the patient's own (condition template + clinician changes)
+  function thresholdsFor(p) { const base = JSON.parse(JSON.stringify(Store.getSettings().thresholds)); const o = (p && p.thresholds) || {};
     Object.keys(o).forEach(k => base[k] = Object.assign(base[k] || {}, o[k])); return base; }
+  const isActive = (p) => p && p.status === "active";
+  const T0 = Date.now();
 
   /* ---------- leader election ---------- */
   function isLeader() {
@@ -38,11 +44,11 @@
     opts = opts || {};
     if (!payload || !payload.device_id) throw new Error("device_id is required");
     const p = Store.getPatientByDevice(payload.device_id);
-    if (!p) throw new Error("Unknown device_id " + payload.device_id + " – link it to a patient in Admin");
+    if (!p) throw new Error("Unknown or unpaired device_id " + payload.device_id + " – the hospital must pair it to an enrolled patient first");
     const num = (v) => (v === null || v === undefined || v === "" ? null : Number(v));
     const r = { ts: payload.ts || new Date().toISOString(), hr: num(payload.hr), spo2: num(payload.spo2), temp: num(payload.temp),
       bpSys: num(payload.bp_sys), bpDia: num(payload.bp_dia), steps: num(payload.steps), battery: num(payload.battery),
-      fall: !!payload.fall, sos: !!payload.sos, lat: num(payload.lat), lng: num(payload.lng), acc: num(payload.gps_acc),
+      fall: !!payload.fall, sos: !!payload.sos, worn: payload.worn !== false, lat: num(payload.lat), lng: num(payload.lng), acc: num(payload.gps_acc),
       source: opts.simulated ? "sim" : "device" };
     if (!opts.simulated) lastReal[payload.device_id] = Date.now();
     Store.addReading(p.id, r);
@@ -53,6 +59,9 @@
   /* ---------- ALERT RULES ---------- */
   function evaluate(p, r) {
     const t = thresholdsFor(p), hits = [];
+    // a fresh reading clears "offline"; a worn reading clears "not worn"
+    Store.getAlerts().filter(a => a.patientId === p.id && a.status !== "resolved" && (a.type === "device_offline" || (a.type === "not_worn" && r.worn))).forEach(a => Store.updateAlert(a.id, { status: "resolved" }, "system", "watch back online / worn"));
+    if (!r.worn) { raise(p, "not_worn", "amber", "Watch not being worn (no pulse contact)", r); return; }
     if (r.sos) hits.push(["sos", "red", "SOS button pressed on watch"]);
     if (r.fall) hits.push(["fall", "red", "Fall detected by watch"]);
     if (r.hr != null) {
@@ -88,7 +97,7 @@
     if (recent && !(recent.level === "amber" && level === "red" && recent.status !== "resolved")) return null;
     if (recent && recent.level === "amber" && level === "red") Store.updateAlert(recent.id, { status: "resolved" }, "system", "escalated to red");
     const loc = r && r.lat != null ? { lat: r.lat, lng: r.lng } : null;
-    const al = Store.addAlert({ patientId: p.id, type, level, msg, loc });
+    const al = Store.addAlert({ patientId: p.id, type, level, msg, loc, faCard: (window.FirstAid && FirstAid.FOR_ALERT[type]) || null });
     notify(p, al);
     return al;
   }
@@ -98,14 +107,15 @@
     const time = new Date(al.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
     const map = al.loc ? ` Map: https://maps.google.com/?q=${al.loc.lat.toFixed(5)},${al.loc.lng.toFixed(5)}` : "";
     const label = al.level === "red" ? "EMERGENCY" : al.level === "amber" ? "WARNING" : "INFO";
-    const text = `[${s.appName}] ${label}: ${p.name} – ${al.msg} at ${time}.${map}`;
-    if (cfg.notifyCaretakerOn.includes(al.level)) {
+    const H = s.hospital || {};
+    const text = `[${H.short || s.appName}] ${label}: ${p.name} – ${al.msg} at ${time}.${map} Hospital: ${H.emergencyLine || ""} Ambulance: ${(s.emergencyNumbers || {}).ambulance || "193"}`;
+    if (cfg.notifyCaretakerOn.includes(al.level) && al.type !== "checkin_alert") {
       Store.getUsers().filter(u => u.role === "caretaker" && (u.patients || []).includes(p.id)).forEach(u => {
         const ph = window.PHRASES[al.type]; const local = ph && ph[u.lang || "tw"] && u.lang !== "en" ? " / " + ph[u.lang || "tw"] : "";
         SMS.send(u.phone, text + local, { alertId: al.id, patientId: p.id, toName: u.name + " (caretaker)" });
       });
     }
-    if (cfg.notifyClinicianOn.includes(al.level)) {
+    if (cfg.notifyClinicianOn.includes(al.level) || al.type === "checkin_alert") {
       const doc = Store.getUser(p.clinicianId);
       if (doc) SMS.send(doc.phone, text, { alertId: al.id, patientId: p.id, toName: doc.name });
       if (cfg.clinicianPhone) SMS.send(cfg.clinicianPhone, text, { alertId: al.id, patientId: p.id, toName: "On-call line" });
@@ -117,7 +127,7 @@
     const s = Store.getSettings(), grace = s.missedDoseGraceMinutes * 60000;
     const now = new Date(), date = Store.today();
     Store.getMeds().filter(m => m.active !== false).forEach(m => {
-      const p = Store.getPatient(m.patientId); if (!p) return;
+      const p = Store.getPatient(m.patientId); if (!isActive(p)) return;
       m.times.forEach(t => {
         const due = new Date(date + "T" + t + ":00"); if (now < due) return;
         let d = Store.findDose(m.id, date, t);
@@ -153,16 +163,18 @@
 
   /* ---------- SMARTWATCH SIMULATOR ---------- */
   function setScenario(pid, scenario) { Store.db.set("scen_" + pid, { scenario, ts: Date.now() }); Store.emit("scenario"); }
-  function getScenario(pid) { const s = Store.db.get("scen_" + pid, null); if (!s) return null; const dur = s.scenario === "wander" ? 60000 : 25000; return Date.now() - s.ts < dur ? s : null; }
+  function getScenario(pid) { const s = Store.db.get("scen_" + pid, null); if (!s) return null; const dur = s.scenario === "wander" ? 60000 : s.scenario === "offline" ? (Store.getSettings().offlineMinutes * 60000 + 20000) : 25000; return Date.now() - s.ts < dur ? s : null; }
 
   function simTick() {
-    Store.getPatients().forEach(p => {
+    Store.activePatients().filter(p => p.deviceId).forEach(p => {
       if (lastReal[p.deviceId] && Date.now() - lastReal[p.deviceId] < 30000) return; // real device is sending – skip sim
       const b = p.baseline || { hr: 75, spo2: 97, temp: 36.6, bpSys: 130, bpDia: 82 };
       const st = sim[p.id] || (sim[p.id] = { pos: { lat: p.home.lat + jitter(0, 0.0004), lng: p.home.lng + jitter(0, 0.0004) },
         hr: b.hr, spo2: b.spo2, temp: b.temp, bpSys: b.bpSys, bpDia: b.bpDia, steps: Math.round(800 + Math.random() * 1500),
         battery: 55 + Math.round(Math.random() * 40), heading: Math.random() * 6.28, lastScenTs: 0 });
-      const sc = getScenario(p.id); const mode = sc ? sc.scenario : "normal"; const fresh = sc && sc.ts !== st.lastScenTs; if (sc) st.lastScenTs = sc.ts;
+      const sc = getScenario(p.id); const mode = sc ? sc.scenario : "normal";
+      if (mode === "offline") return; // watch stops sending (switched off / no signal)
+      const fresh = sc && sc.ts !== st.lastScenTs; if (sc) st.lastScenTs = sc.ts;
       // vitals random walk toward baseline (or scenario target)
       const target = { hr: b.hr, spo2: b.spo2, temp: b.temp, bpSys: b.bpSys };
       if (mode === "high_hr") target.hr = 142; if (mode === "low_spo2") target.spo2 = 86; if (mode === "fever") target.temp = 39.3;
@@ -179,7 +191,8 @@
       else if (mode === "fall") { /* lying still */ }
       else { if (dHome > p.safeRadius * 0.5) { st.pos.lat += (p.home.lat - st.pos.lat) * 0.2; st.pos.lng += (p.home.lng - st.pos.lng) * 0.2; }
         else if (Math.random() < 0.35) { st.heading += jitter(0, 0.8); st.pos.lat += Math.sin(st.heading) * 0.00006; st.pos.lng += Math.cos(st.heading) * 0.00006; st.steps += Math.round(Math.random() * 12); } }
-      const payload = { device_id: p.deviceId, ts: new Date().toISOString(), hr: Math.round(st.hr), spo2: Math.round(st.spo2), temp: +st.temp.toFixed(1),
+      const worn = mode !== "not_worn";
+      const payload = { device_id: p.deviceId, ts: new Date().toISOString(), worn, hr: worn ? Math.round(st.hr) : null, spo2: worn ? Math.round(st.spo2) : null, temp: +st.temp.toFixed(1),
         bp_sys: Math.round(st.bpSys), bp_dia: Math.round(st.bpDia), steps: st.steps, battery: st.battery,
         fall: mode === "fall" && fresh, sos: mode === "sos" && fresh, lat: +st.pos.lat.toFixed(6), lng: +st.pos.lng.toFixed(6), gps_acc: 6 + Math.round(Math.random() * 8) };
       try { ingest(payload, { simulated: true }); } catch (e) { console.warn(e.message); }
@@ -196,16 +209,135 @@
     catch (e) { Store.db.set("feed_status", { ok: false, ts: Date.now(), error: String(e.message || e) }); }
   }
 
+  /* ---------- DEVICE OFFLINE check ---------- */
+  function offlineTick() {
+    if (Date.now() - T0 < 20000) return; // give the watches a moment after the page opens
+    const mins = Store.getSettings().offlineMinutes || 2;
+    Store.activePatients().filter(p => p.deviceId).forEach(p => {
+      const r = Store.latest(p.id); const age = r ? Date.now() - new Date(r.ts).getTime() : Infinity;
+      if (age > mins * 60000) raise(p, "device_offline", "amber", `Watch ${p.deviceId} offline – no data for ${r ? Math.round(age / 60000) + " min" : "a long time"}`, null);
+    });
+  }
+
+  /* ---------- APPOINTMENT reminders (day before + same day) ---------- */
+  const APPT_TYPES = { clinic: "Clinic review", lab: "Lab test", wound: "Wound dressing", physio: "Physiotherapy", other: "Appointment" };
+  function apptReminder(a, kind) {
+    const p = Store.getPatient(a.patientId); if (!isActive(p)) return;
+    const when = kind === "sameDay" ? "TODAY" : "tomorrow";
+    const msg = `${APPT_TYPES[a.type] || "Appointment"} ${when} at ${a.time} – ${a.place}`;
+    const al = Store.addAlert({ patientId: p.id, type: "appointment", level: "info", msg, apptId: a.id });
+    const H = Store.hospital();
+    Store.caretakersOf(p.id).forEach(u => SMS.send(u.phone, `[${H.short}] Reminder: ${p.name} – ${msg}. Call ${H.phone} to change.`, { patientId: p.id, toName: u.name + " (caretaker)", alertId: al.id }));
+    a.reminders = a.reminders || {}; a.reminders[kind] = new Date().toISOString(); Store.saveAppointment(a);
+    return al;
+  }
+  function apptTick() {
+    const T = Store.today(), tomorrow = Store.addDays(T, 1), hr = new Date().getHours();
+    Store.getAppointments().filter(a => a.status === "scheduled").forEach(a => {
+      const rem = a.reminders || {};
+      if (a.date === tomorrow && !rem.dayBefore && hr >= 8) apptReminder(a, "dayBefore");
+      else if (a.date === T && !rem.sameDay && (a.time > new Date().toTimeString().slice(0, 5))) apptReminder(a, "sameDay");
+    });
+  }
+
+  /* ---------- CARETAKER DAILY CHECK-IN ---------- */
+  // answers: pain 0-4, wound ok|red|bleeding|none, ate yes|little|no, walked yes|little|no, mood good|ok|low|confused, breathing normal|bit|hard
+  function scoreCheckin(p, a) {
+    const red = [], amber = [];
+    if (a.breathing === "hard") red.push("Breathing very hard"); else if (a.breathing === "bit") amber.push("Breathing a bit hard");
+    if (a.pain >= 4) red.push("Worst pain"); else if (a.pain === 3) amber.push("Bad pain");
+    if (a.wound === "bleeding") red.push("Wound bleeding / pus"); else if (a.wound === "red") amber.push("Wound red or swollen");
+    if (a.mood === "confused") red.push("Confused or very sleepy"); else if (a.mood === "low") amber.push("Low mood / not themselves");
+    if (a.ate === "no") amber.push("Did not eat"); else if (a.ate === "little") amber.push("Ate only a little");
+    if (a.walked === "no") amber.push("Did not walk / stayed in bed"); else if (a.walked === "little") amber.push("Walked only a little");
+    const level = red.length ? "red" : (amber.length >= 2 || amber.some(x => /Breathing|pain|Wound/.test(x))) ? "amber" : "green";
+    let card = null;
+    if (a.breathing === "hard" || a.breathing === "bit") card = "breathing";
+    else if (a.wound === "bleeding" || a.wound === "red") card = "bleeding";
+    else if (a.mood === "confused") card = p.condition === "diabetes" ? "low_sugar" : "stroke";
+    else if (a.pain >= 4 && (p.condition === "heart_failure" || p.condition === "hypertension")) card = "chest_pain";
+    return { level, reasons: red.concat(amber), card };
+  }
+  function submitCheckin(pid, answers, by) {
+    const p = Store.getPatient(pid); if (!p) throw new Error("no patient");
+    const sc = scoreCheckin(p, answers);
+    const c = Store.addCheckin({ patientId: pid, by, answers, level: sc.level, reasons: sc.reasons, faCard: sc.card, reviewed: sc.level === "green" });
+    Store.getAlerts().filter(a => a.patientId === pid && a.type === "checkin_due" && a.status !== "resolved").forEach(a => Store.updateAlert(a.id, { status: "resolved" }, by, "check-in done"));
+    if (sc.level !== "green") {
+      const al = Store.addAlert({ patientId: pid, type: "checkin_alert", level: sc.level, msg: "Check-in: " + sc.reasons.join(", "), checkinId: c.id, faCard: sc.card });
+      notify(p, al); Store.updateCheckin(c.id, { alertId: al.id }); c.alertId = al.id;
+    }
+    return c;
+  }
+  function checkinTick() {
+    const s = Store.getSettings(), T = Store.today(), hm = new Date().toTimeString().slice(0, 5);
+    if (hm < (s.checkinReminderTime || "10:00")) return;
+    Store.activePatients().forEach(p => {
+      if (Store.getCheckins(p.id).some(c => c.date === T)) return;
+      if (Store.getAlerts().some(a => a.patientId === p.id && a.type === "checkin_due" && ymd(new Date(a.ts)) === T)) return;
+      Store.addAlert({ patientId: p.id, type: "checkin_due", level: "info", msg: "Daily check-in not done yet" });
+    });
+  }
+
+  /* ---------- READMISSION RISK (simple demo score – NOT a validated clinical tool) ---------- */
+  function riskFor(p) {
+    let score = 0; const why = [];
+    const add = (n, w) => { score += n; why.push(w); };
+    if (!isActive(p)) return { level: "grey", score: 0, why: ["Monitoring ended"] };
+    const tmpl = (window.CONDITIONS || {})[p.condition]; if (tmpl && tmpl.risk >= 2) add(1, "High-risk condition (" + tmpl.label + ")");
+    if (p.age >= 75) add(1, "Age 75+");
+    const dsd = Store.daysBetween(p.discharge.dischargeDate, Store.today()); if (dsd <= 7) add(1, "First week after discharge");
+    const open = Store.getAlerts().filter(a => a.patientId === p.id && a.status !== "resolved");
+    if (open.some(a => a.level === "red")) add(3, "Open red alert");
+    else if (open.some(a => a.level === "amber" && !["device_offline", "not_worn", "low_battery", "geofence"].includes(a.type))) add(1, "Open amber alert");
+    const recent = Store.getAlerts().filter(a => a.patientId === p.id && a.level === "red" && Date.now() - new Date(a.ts) < 48 * 3600000 && a.status === "resolved").length;
+    if (recent) add(1, recent + " red alert(s) in last 48 h");
+    const cis = Store.getCheckins(p.id).filter(c => Store.daysBetween(c.date, Store.today()) <= 2);
+    if (cis.some(c => c.level === "red")) add(3, "Red check-in (last 48 h)"); else if (cis.some(c => c.level === "amber")) add(1, "Amber check-in (last 48 h)");
+    const logs = Store.getDoseLogs(p.id).filter(d => Store.daysBetween(d.date, Store.today()) <= 7 && (d.status === "taken" || d.status === "missed"));
+    if (logs.length) { const pct = Math.round(logs.filter(d => d.status === "taken").length / logs.length * 100); if (pct < 80) add(2, "Medicine adherence " + pct + "% (7 days)"); }
+    const ap = Store.getAppointments(p.id);
+    if (ap.some(a => a.status === "missed" || (a.status === "scheduled" && a.date < Store.today()))) add(2, "Missed follow-up appointment");
+    const r = Store.latest(p.id); if (p.deviceId && r && Date.now() - new Date(r.ts) > (Store.getSettings().offlineMinutes || 2) * 60000 * 3) add(1, "Watch data missing");
+    return { level: score >= 5 ? "red" : score >= 3 ? "amber" : "green", score, why };
+  }
+
+  /* ---------- HOSPITAL ACTIONS ---------- */
+  function pairDevice(pid, devId) {
+    const p = Store.getPatient(pid), d = Store.getDevice(devId); if (!p || !d) throw new Error("patient or watch not found");
+    if (d.status === "paired" && d.patientId !== pid) throw new Error("Watch " + devId + " is already paired to another patient");
+    if (p.deviceId && p.deviceId !== devId) unpairDevice(pid, "replaced");
+    d.status = "paired"; d.patientId = pid; d.pairedAt = new Date().toISOString(); Store.saveDevice(d);
+    const q = Store.getPatient(pid); q.deviceId = devId; Store.savePatient(q); Store.audit("Watch paired", devId + " → " + q.name, pid);
+  }
+  function unpairDevice(pid, why) {
+    const p = Store.getPatient(pid); if (!p || !p.deviceId) return;
+    const d = Store.getDevice(p.deviceId); if (d) { d.status = "cleaning"; d.patientId = null; d.notes = "Returned by " + p.name + " – clean & charge"; Store.saveDevice(d); }
+    p.monitoring.lastDevice = p.deviceId; Store.audit("Watch unpaired", p.deviceId + " from " + p.name + (why ? " (" + why + ")" : ""), pid);
+    p.deviceId = null; Store.savePatient(p);
+  }
+  function endMonitoring(pid, outcome, summary) {
+    const p = Store.getPatient(pid); if (!p) return; const u = Store.currentUser();
+    unpairDevice(pid, "monitoring ended");
+    const q = Store.getPatient(pid);
+    q.status = "ended"; q.monitoring = Object.assign(q.monitoring || {}, { endedAt: new Date().toISOString(), outcome, endSummary: summary || "", endedBy: u ? u.name : "system" });
+    Store.savePatient(q);
+    Store.getAlerts().filter(a => a.patientId === pid && a.status !== "resolved").forEach(a => Store.updateAlert(a.id, { status: "resolved" }, u ? u.name : "system", "monitoring ended"));
+    Store.audit("Monitoring ended", q.name + " · " + outcome, pid);
+    Store.caretakersOf(pid).forEach(c => SMS.send(c.phone, `[${Store.hospital().short}] Home monitoring for ${q.name} has ended (${outcome}). Please return the watch to ${Store.hospital().name}. Thank you.`, { patientId: pid, toName: c.name + " (caretaker)" }));
+  }
+
   /* ---------- main loop ---------- */
   let lastSim = 0, lastMed = 0;
   function loop() {
     if (!isLeader()) return;
     const s = Store.getSettings();
     if (s.simulatorOn !== false && Date.now() - lastSim >= s.telemetryIntervalMs) { lastSim = Date.now(); simTick(); }
-    if (Date.now() - lastMed >= 5000) { lastMed = Date.now(); medTick(); }
+    if (Date.now() - lastMed >= 5000) { lastMed = Date.now(); medTick(); apptTick(); checkinTick(); offlineTick(); }
     feedTick();
   }
   setInterval(loop, 1000);
 
-  window.Engine = { ingest, evaluate, raise, markTaken, markMissed, triggerReminderNow, setScenario, getScenario, distM, thresholdsFor, isLeader, notify, simTick, medTick };
+  window.Engine = { ingest, evaluate, raise, markTaken, markMissed, triggerReminderNow, setScenario, getScenario, distM, thresholdsFor, isLeader, notify, simTick, medTick,
+    apptTick, apptReminder, offlineTick, checkinTick, scoreCheckin, submitCheckin, riskFor, pairDevice, unpairDevice, endMonitoring, APPT_TYPES };
 })();

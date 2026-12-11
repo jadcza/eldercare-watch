@@ -69,6 +69,7 @@
         if (stopFlag) break; await this.voice(key, lang); if (i < times - 1) await wait(1500);
       }
     },
+    say(text, lang) { return speak(text, lang || "en"); },
     stop() { stopFlag = true; if (current) { try { current.pause(); } catch (e) {} } if ("speechSynthesis" in window) speechSynthesis.cancel(); }
   };
   window.Sound = Sound;

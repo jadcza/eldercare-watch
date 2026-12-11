@@ -3,8 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ElderCare Watch</title>
-<meta name="description" content="IoT smartwatch health monitoring and medication adherence for older people – caretakers, doctors and nurses.">
+<title>ElderCare Watch · Post-discharge</title>
+<meta name="description" content="Hospital-managed post-discharge health monitoring watch: discharge plans, caretaker check-ins, first-aid picture cards, alarms in Twi, Kusaal and English.">
 <meta name="theme-color" content="#0f766e">
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>⌚</text></svg>">
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="">
@@ -12,18 +12,25 @@
 </head>
 <body>
 <header class="topbar" id="topbar"></header>
-<div class="demo-banner" id="demo-banner">DEMO · sample patients · smartwatch data is SIMULATED · SMS is SIMULATED (no real messages sent)</div>
+<div class="demo-banner" id="demo-banner">DEMO · fictional hospital &amp; patients · watch data SIMULATED · not a certified medical device</div>
 <main id="app" tabindex="-1"></main>
+<footer class="foot">Demo app · simulated data · <b>not a certified medical device</b> · clinical thresholds must be set by the hospital's clinicians · first-aid cards do not replace professional care – call for help first (Ambulance 193 / 112) · Twi &amp; Kusaal text are drafts awaiting native-speaker review.</footer>
 <div id="overlay-root"></div>
 <div id="toast-root" aria-live="polite"></div>
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin=""></script>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <script src="js/config.js"></script>
 <script src="js/phrases.js"></script>
+<script src="js/conditions.js"></script>
+<script src="js/firstaid.js"></script>
 <script src="js/store.js"></script>
 <script src="js/audio.js"></script>
 <script src="js/sms.js"></script>
 <script src="js/engine.js"></script>
-<script src="js/app.js"></script>
+<script src="js/ui-core.js"></script>
+<script src="js/ui-care.js"></script>
+<script src="js/ui-clinic.js"></script>
+<script src="js/ui-admin.js"></script>
+<script src="js/main.js"></script>
 </body>
 </html>
